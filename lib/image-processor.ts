@@ -35,11 +35,10 @@ export function calculateDimensions(
  * Split image into 4 A4 sheets (2x2 grid) that can be reassembled into the original
  *
  * Process:
- * 1. Apply rotation to full image (if needed)
- * 2. Resize to target width while maintaining aspect ratio
- * 3. Split into exact 2x2 grid (no overlap)
- * 4. Add grid lines and alignment marks to each sheet
- * 5. Add white padding if needed to ensure sheets can be perfectly reassembled
+ * 1. Apply rotation to full image (if needed) - keep original resolution
+ * 2. Split into exact 2x2 grid (no overlap) - keep original resolution
+ * 3. Rescale each split part to target dimensions so final assembled width = targetWidthInches
+ * 4. Ensure parts are aligned to corners for perfect reassembly
  */
 export async function splitImageIntoSheets(
     imageBuffer: Buffer,
@@ -47,7 +46,7 @@ export async function splitImageIntoSheets(
 ): Promise<{ buffers: Buffer[]; positions: SplitImage["position"][] }> {
     const { targetWidthInches, rotation } = settings;
 
-    // STEP 1: Apply rotation first (to the full image)
+    // STEP 1: Apply rotation first (to the full image) - keep original resolution
     let processedImage = sharp(imageBuffer);
 
     if (rotation !== 0) {
@@ -61,38 +60,13 @@ export async function splitImageIntoSheets(
     const originalWidth = rotatedMetadata.width || 0;
     const originalHeight = rotatedMetadata.height || 0;
 
-    // STEP 2: Calculate target dimensions based on desired print width
-    // We want the FINAL assembled image to be targetWidthInches wide
-    // Always use OPTIMAL_DPI (300) for print output to ensure correct physical size
-    const OPTIMAL_DPI = 300;
-    const targetDPI = OPTIMAL_DPI;
+    // Convert to buffer for splitting (at original resolution)
+    const rotatedBuffer = await processedImage.toBuffer();
 
-    const pixelsPerMm = targetDPI / 25.4;
-    const pixelsPerInch = targetDPI;
-
-    // Calculate final image dimensions at target width and DPI
-    // This will resize the image to achieve the target print size
-    const finalWidth = Math.round(targetWidthInches * pixelsPerInch);
-    const aspectRatio = originalHeight / originalWidth;
-    const finalHeight = Math.round(finalWidth * aspectRatio);
-
-    // Resize image to target dimensions
-    processedImage = processedImage.resize(finalWidth, finalHeight, {
-        fit: "fill",
-        kernel: "lanczos3", // High quality
-    });
-
-    // Convert to buffer for splitting
-    const resizedBuffer = await processedImage.toBuffer();
-
-    // STEP 3: Calculate split dimensions
-    // Grid spacing in pixels (1cm)
-    const gridSpacingPx = Math.round(GRID_SPACING_CM * 10 * pixelsPerMm);
-
-    // Split image into exactly 4 equal parts
+    // STEP 2: Split image into exactly 4 equal parts at original resolution
     // Calculate width and height for each quadrant
-    const halfWidth = Math.ceil(finalWidth / 2);
-    const halfHeight = Math.ceil(finalHeight / 2);
+    const halfWidth = Math.ceil(originalWidth / 2);
+    const halfHeight = Math.ceil(originalHeight / 2);
 
     // Positions for 2x2 grid
     const positions: SplitImage["position"][] = [
@@ -104,21 +78,34 @@ export async function splitImageIntoSheets(
 
     const buffers: Buffer[] = [];
 
-    // STEP 4: Extract each sheet as exact quadrant
+    // STEP 3: Extract and rescale each sheet
+    // Calculate target dimensions for each split part
+    // Each part should be targetWidthInches/2 wide so final assembled = targetWidthInches
+    const OPTIMAL_DPI = 300;
+    const pixelsPerInch = OPTIMAL_DPI;
+
+    // Each split part target width (half of the final assembled width)
+    const splitPartTargetWidth = Math.round((targetWidthInches / 2) * pixelsPerInch);
+
+    // Calculate target height based on aspect ratio of each split part
+    // Since we split evenly, aspect ratio is the same for all parts
+    const splitPartAspectRatio = halfHeight / halfWidth;
+    const splitPartTargetHeight = Math.round(splitPartTargetWidth * splitPartAspectRatio);
+
     for (const pos of positions) {
         const { row, col } = pos;
 
-        // Calculate extraction boundaries - perfect quadrants
+        // Calculate extraction boundaries - perfect quadrants from original image
         const left = col * halfWidth;
         const top = row * halfHeight;
 
         // Calculate width and height for this quadrant
         // Last column/row may have fewer pixels if image dimensions are odd
-        const extractWidth = Math.min(halfWidth, finalWidth - left);
-        const extractHeight = Math.min(halfHeight, finalHeight - top);
+        const extractWidth = Math.min(halfWidth, originalWidth - left);
+        const extractHeight = Math.min(halfHeight, originalHeight - top);
 
-        // Extract this section from the resized image
-        let sheet = sharp(resizedBuffer).extract({
+        // Extract this section from the rotated image (at original resolution)
+        let sheet = sharp(rotatedBuffer).extract({
             left: Math.round(left),
             top: Math.round(top),
             width: Math.round(extractWidth),
@@ -126,7 +113,7 @@ export async function splitImageIntoSheets(
         });
 
         // If this quadrant is smaller than halfWidth/halfHeight, extend it with white padding
-        // This ensures all sheets are the same size and can be perfectly reassembled
+        // This ensures all sheets are the same size before rescaling
         if (extractWidth < halfWidth || extractHeight < halfHeight) {
             sheet = sheet.extend({
                 right: Math.round(halfWidth - extractWidth),
@@ -135,20 +122,14 @@ export async function splitImageIntoSheets(
             });
         }
 
+        // STEP 4: Rescale each split part to target dimensions
+        // This ensures when assembled, the final image width = targetWidthInches
+        sheet = sheet.resize(splitPartTargetWidth, splitPartTargetHeight, {
+            fit: "fill",
+            kernel: "lanczos3", // High quality resampling
+        });
+
         const sheetBuffer = await sheet.toBuffer();
-
-        // // STEP 5: Add grid lines and alignment marks
-        // const sheetWithGrid = await addGridAndMarks(
-        //     sheetBuffer,
-        //     halfWidth,
-        //     halfHeight,
-        //     gridSpacingPx,
-        //     0, // No overlap in new design
-        //     pos,
-        //     pixelsPerMm
-        // );
-
-        // STEP 5: No grid lines or alignment marks - just push the clean sheet
         buffers.push(sheetBuffer);
     }
 
